@@ -4,71 +4,152 @@ namespace enrol_sis\local;
 
 defined('MOODLE_INTERNAL') || die();
 
-/** Validates SIS roster workbooks and applies them through Moodle's user-upload processor. */
+/** Validates SIS Moodle CSV exports and applies them through Moodle's user-upload processor. */
 class roster_importer {
     private const MAX_FILE_BYTES = 10485760;
     private const MAX_ROWS = 5000;
+    private const HEADERS = [
+        'username', 'firstname', 'lastname', 'email', 'password', 'auth', 'idnumber', 'institution', 'department',
+        'city', 'country', 'timezone', 'lang', 'mailformat', 'maildisplay', 'maildigest', 'htmleditor', 'autosubscribe',
+        'emailstop', 'interests', 'theme', 'icq', 'msn', 'aim', 'yahoo', 'phone1', 'phone2', 'address', 'url',
+        'description', 'descriptionformat', 'oldusername', 'deleted', 'suspended', 'alternatename', 'lastnamephonetic',
+        'firstnamephonetic', 'middlename', 'cohort1', 'cohort2', 'cohort3', 'course1', 'type1', 'role1', 'group1',
+        'enroltimestart1', 'enrolperiod1', 'enrolstatus1', 'course2', 'type2', 'role2', 'group2', 'enroltimestart2',
+        'enrolperiod2', 'enrolstatus2', 'sysrole1', 'sysrole2', 'sysrole3', 'categoryrole1', 'category1', 'category2',
+        'mnethostid',
+    ];
+    private const NATIVE_HEADERS = [
+        'username', 'firstname', 'lastname', 'email', 'password', 'auth', 'idnumber', 'institution', 'department',
+        'city', 'country', 'timezone', 'lang', 'mailformat', 'maildisplay', 'maildigest', 'htmleditor', 'autosubscribe',
+        'emailstop', 'interests', 'theme', 'icq', 'msn', 'aim', 'yahoo', 'phone1', 'phone2', 'address', 'url',
+        'description', 'descriptionformat', 'oldusername', 'deleted', 'suspended', 'alternatename', 'lastnamephonetic',
+        'firstnamephonetic', 'middlename',
+    ];
+    private array $parseissues = [];
 
-    public function parse_workbook(string $content): array {
+    public function parse_issues(): array {
+        return $this->parseissues;
+    }
+
+    public function parse_csv(string $content): array {
         global $CFG;
-        if ($content === '' || strlen($content) > self::MAX_FILE_BYTES || substr($content, 0, 2) !== 'PK') {
+        $this->parseissues = [];
+        if ($content === '' || strlen($content) > self::MAX_FILE_BYTES) {
             throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
         }
-        require_once($CFG->dirroot . '/lib/phpspreadsheet/vendor/autoload.php');
-        $directory = make_temp_directory('enrol_sis');
-        $path = tempnam($directory, 'roster-');
-        if ($path === false) {
+        $stream = fopen('php://temp', 'w+b');
+        if ($stream === false || fwrite($stream, $content) !== strlen($content)) {
+            if (is_resource($stream)) {
+                fclose($stream);
+            }
             throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
         }
         try {
-            chmod($path, 0600);
-            if (file_put_contents($path, $content, LOCK_EX) !== strlen($content)) {
+            rewind($stream);
+            $header = fgetcsv($stream, 0, ',', '"', '');
+            if (!is_array($header)) {
                 throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
             }
-            $reader = \PhpOffice\PhpSpreadsheet\IOFactory::createReader('Xlsx');
-            $reader->setReadDataOnly(true);
-            $workbook = $reader->load($path);
-            $moodledata = $this->read_sheet($workbook->getSheetByName('Moodle CSV'), ['username', 'idnumber', 'firstname', 'lastname', 'email']);
-            $sisdata = $this->read_sheet($workbook->getSheetByName('SIS Link'), ['eaglesid', 'studentnumber', 'englishname', 'fullname', 'email', 'level']);
-            if (!$moodledata || count($moodledata) !== count($sisdata) || count($sisdata) > self::MAX_ROWS) {
+            $header[0] = preg_replace('/^\xEF\xBB\xBF/', '', (string)$header[0]);
+            $headers = array_map(static fn($value): string => strtolower(trim((string)$value)), $header);
+            if ($headers !== self::HEADERS) {
                 throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
             }
-
             $rows = [];
-            $seenids = [];
-            $seennumbers = [];
-            $seenemails = [];
-            foreach ($sisdata as $index => $sisrow) {
-                $moodlerow = $moodledata[$index];
+            $candidates = [];
+            $csvrownumber = 1;
+            while (($values = fgetcsv($stream, 0, ',', '"', '')) !== false) {
+                $csvrownumber++;
+                if (count(array_filter($values, static fn($value): bool => trim((string)$value) !== '')) === 0) {
+                    continue;
+                }
+                if (count($candidates) + count($this->parseissues) >= self::MAX_ROWS) {
+                    throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
+                }
+                if (count($values) !== count(self::HEADERS)) {
+                    $this->parseissues[] = ['rowNumber' => $csvrownumber, 'eaglesId' => '', 'code' => 'row_column_count'];
+                    continue;
+                }
+                $record = array_combine(self::HEADERS, array_map(static fn($value): string => trim((string)$value), $values));
+                if (!is_array($record)) {
+                    throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
+                }
+                try {
+                    $level = cohort_mapping::level_for_idnumber($record['cohort1']);
+                } catch (\Throwable $error) {
+                    $this->parseissues[] = ['rowNumber' => $csvrownumber, 'eaglesId' => $record['username'], 'code' => 'level_mapping_invalid'];
+                    continue;
+                }
                 $row = [
-                    'eaglesId' => trim((string)$sisrow['eaglesid']),
-                    'studentNumber' => trim((string)$sisrow['studentnumber']),
-                    'englishName' => trim((string)$sisrow['englishname']),
-                    'fullName' => trim((string)$sisrow['fullname']),
-                    'email' => strtolower(trim((string)$sisrow['email'])),
-                    'level' => trim((string)$sisrow['level']),
+                    'rowNumber' => $csvrownumber,
+                    'eaglesId' => $record['username'],
+                    'studentNumber' => $record['idnumber'],
+                    'englishName' => $record['firstname'],
+                    'fullName' => $record['lastname'],
+                    'email' => strtolower($record['email']),
+                    'password' => $record['password'],
+                    'level' => $level,
+                    'cohort1' => $record['cohort1'],
+                    'cohort2' => $record['cohort2'],
+                    'cohort3' => $record['cohort3'],
+                    'native' => array_intersect_key($record, array_flip(self::NATIVE_HEADERS)),
                 ];
                 if ($row['eaglesId'] === '' || !preg_match('/^[a-z0-9._@-]{1,100}$/', $row['eaglesId']) ||
                         !ctype_digit($row['studentNumber']) || (int)$row['studentNumber'] < 1 ||
-                        $row['englishName'] === '' || $row['fullName'] === '' || $row['level'] === '' ||
+                        $row['englishName'] === '' || $row['fullName'] === '' || $row['password'] === '' ||
                         !validate_email($row['email'])) {
-                    throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
+                    $this->parseissues[] = ['rowNumber' => $csvrownumber, 'eaglesId' => $row['eaglesId'], 'code' => 'required_field_invalid'];
+                    continue;
                 }
-                if ($row['eaglesId'] !== trim((string)$moodlerow['username']) ||
-                        $row['studentNumber'] !== trim((string)$moodlerow['idnumber']) ||
-                        $row['englishName'] !== trim((string)$moodlerow['firstname']) ||
-                        $row['fullName'] !== trim((string)$moodlerow['lastname']) ||
-                        $row['email'] !== strtolower(trim((string)$moodlerow['email']))) {
-                    throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
+                $expectedcohort3 = in_array($level, ['A2 Flyers', 'A2 KET', 'B1 PET'], true) ? 'ielts' : '';
+                if ($row['cohort2'] !== 'eaglesclub' || $row['cohort3'] !== $expectedcohort3 ||
+                        $record['institution'] !== 'The Eagles Club' || $record['city'] !== 'TP Ho Chi Minh' ||
+                        $record['country'] !== 'VN' || $record['timezone'] !== 'Asia/Ho_Chi_Minh' ||
+                        $record['lang'] !== 'vi' || $record['mailformat'] !== '1' || $record['maildisplay'] !== '2' ||
+                        $record['maildigest'] !== '1' || $record['htmleditor'] !== '0' ||
+                        $record['autosubscribe'] !== '1' || $record['emailstop'] !== '0' ||
+                        $record['deleted'] !== '' || $record['suspended'] !== '' ||
+                        $record['course1'] !== '' || $record['course2'] !== '') {
+                    $this->parseissues[] = ['rowNumber' => $csvrownumber, 'eaglesId' => $row['eaglesId'], 'code' => 'default_fields_invalid'];
+                    continue;
                 }
-                if (isset($seenids[$row['eaglesId']]) || isset($seennumbers[$row['studentNumber']]) ||
-                        (empty($CFG->allowaccountssameemail) && isset($seenemails[$row['email']]))) {
-                    throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
+                $candidates[] = $row;
+            }
+            $keycounts = ['eaglesId' => [], 'studentNumber' => [], 'email' => []];
+            foreach ($candidates as $row) {
+                foreach (array_keys($keycounts) as $key) {
+                    if ($key === 'email' && !empty($CFG->allowaccountssameemail)) {
+                        continue;
+                    }
+                    $value = $key === 'email' ? strtolower($row[$key]) : $row[$key];
+                    $keycounts[$key][$value] = ($keycounts[$key][$value] ?? 0) + 1;
                 }
-                $seenids[$row['eaglesId']] = true;
-                $seennumbers[$row['studentNumber']] = true;
-                $seenemails[$row['email']] = true;
-                $rows[] = $row;
+            }
+            foreach ($candidates as $row) {
+                $duplicate = false;
+                foreach (array_keys($keycounts) as $key) {
+                    if ($key === 'email' && !empty($CFG->allowaccountssameemail)) {
+                        continue;
+                    }
+                    $value = $key === 'email' ? strtolower($row[$key]) : $row[$key];
+                    if (($keycounts[$key][$value] ?? 0) > 1) {
+                        $this->parseissues[] = [
+                            'rowNumber' => (int)$row['rowNumber'],
+                            'eaglesId' => (string)$row['eaglesId'],
+                            'code' => 'duplicate_' . $key,
+                        ];
+                        $duplicate = true;
+                    }
+                }
+                if (!$duplicate) {
+                    $rows[] = $row;
+                }
+            }
+            if (!$rows) {
+                if ($this->parseissues) {
+                    return [];
+                }
+                throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
             }
             return $rows;
         } catch (\moodle_exception $error) {
@@ -76,70 +157,73 @@ class roster_importer {
         } catch (\Throwable $error) {
             throw new \moodle_exception('rosterimportinvalid', 'enrol_sis', '', null, get_class($error));
         } finally {
-            @unlink($path);
+            fclose($stream);
         }
     }
 
-    private function read_sheet(?\PhpOffice\PhpSpreadsheet\Worksheet\Worksheet $sheet, array $requiredheaders): array {
-        if (!$sheet) {
-            throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
-        }
-        $data = $sheet->toArray(null, true, true, false);
-        if (!$data || !is_array($data[0] ?? null)) {
-            throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
-        }
-        $headers = array_map(static fn($value): string => strtolower(trim((string)$value, " \t\n\r\0\x0B")), array_shift($data));
-        if (array_values($headers) !== $requiredheaders) {
-            throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
-        }
-        $rows = [];
-        foreach ($data as $values) {
-            $values = array_slice(array_pad($values, count($headers), ''), 0, count($headers));
-            if (count(array_filter($values, static fn($value): bool => trim((string)$value) !== '')) === 0) {
-                continue;
-            }
-            $rows[] = array_combine($headers, array_map(static fn($value): string => trim((string)$value), $values));
-        }
-        return $rows;
-    }
-
-    public function preflight(array $rows): void {
+    /** Validate rows independently so one target-side conflict cannot block unrelated students. */
+    public function preflight(array $rows): array {
         global $CFG, $DB;
         $contextid = \context_system::instance()->id;
-        $levels = array_values(array_unique(array_map(static fn(array $row): string => $row['level'], $rows)));
-        $missingcourses = [];
-        foreach ($levels as $level) {
-            $courses = $DB->get_records('course', ['idnumber' => $level], '', 'id,idnumber');
-            if (count($courses) !== 1 || (int)reset($courses)->id === SITEID) {
-                $missingcourses[] = $level;
-            }
-        }
-        if ($missingcourses) {
-            throw new \moodle_exception('rostermissingcourses', 'enrol_sis', '', implode(', ', $missingcourses));
-        }
+        $validrows = [];
+        $issues = $this->parseissues;
+        $addissue = static function (array $row, string $code) use (&$issues): void {
+            $issues[] = [
+                'rowNumber' => (int)($row['rowNumber'] ?? 0),
+                'eaglesId' => (string)($row['eaglesId'] ?? ''),
+                'code' => $code,
+            ];
+        };
         foreach ($rows as $row) {
+            $rowissues = [];
+            $courseidnumber = cohort_mapping::course_idnumber($row['level']);
+            $courses = $DB->get_records('course', ['idnumber' => $courseidnumber], '', 'id,idnumber');
+            if (count($courses) !== 1 || (int)reset($courses)->id === SITEID) {
+                $rowissues[] = 'course_missing';
+            }
+            $passworderror = null;
+            if (!check_password_policy($row['password'], $passworderror)) {
+                $rowissues[] = 'password_policy';
+            }
             $user = $DB->get_record('user', ['username' => $row['eaglesId'], 'deleted' => 0]);
             if ($user && (string)$user->idnumber !== $row['studentNumber']) {
-                throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
+                $rowissues[] = 'username_student_number_conflict';
             }
             $numbermatches = $DB->get_records('user', ['idnumber' => $row['studentNumber'], 'deleted' => 0], '', 'id,username');
             foreach ($numbermatches as $match) {
                 if (!$user || (int)$match->id !== (int)$user->id) {
-                    throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
+                    $rowissues[] = 'student_number_in_use';
+                    break;
                 }
             }
             if (empty($CFG->allowaccountssameemail) && $DB->record_exists_select(
                     'user', 'LOWER(email) = LOWER(?) AND username <> ? AND deleted = 0', [$row['email'], $row['eaglesId']])) {
-                throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
+                $rowissues[] = 'email_in_use';
             }
-            $identity = cohort_mapping::for_level($row['level']);
-            $this->validate_cohort($contextid, $identity['idnumber'], $identity['name']);
-            $this->validate_cohort($contextid, 'eagles-club', 'Eagles Club');
+            try {
+                $identity = cohort_mapping::for_level($row['level']);
+                $this->validate_cohort($contextid, $identity['idnumber'], $identity['name']);
+                $this->validate_cohort($contextid, 'eaglesclub', 'Eagles Club');
+                if ($row['cohort3'] === 'ielts') {
+                    $this->validate_cohort($contextid, 'ielts', 'B2+ IELTS');
+                }
+            } catch (\Throwable $error) {
+                $rowissues[] = $error instanceof \moodle_exception && $error->errorcode === 'rostermissingcohort'
+                    ? 'cohort_missing'
+                    : 'cohort_conflict';
+            }
             $link = $DB->get_record('enrol_sis_link', ['eaglesid' => $row['eaglesId']]);
             if ($link && $user && (int)$link->userid !== (int)$user->id) {
-                throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
+                $rowissues[] = 'sis_link_conflict';
+            }
+            foreach (array_unique($rowissues) as $code) {
+                $addissue($row, $code);
+            }
+            if (!$rowissues) {
+                $validrows[] = $row;
             }
         }
+        return ['rows' => $validrows, 'issues' => $issues];
     }
 
     private function validate_cohort(int $contextid, string $idnumber, string $name): void {
@@ -161,9 +245,9 @@ class roster_importer {
         if ($stream === false) {
             throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
         }
-        fputcsv($stream, ['username', 'idnumber', 'firstname', 'lastname', 'email'], ',', '"', '');
+        fputcsv($stream, self::NATIVE_HEADERS, ',', '"', '');
         foreach ($rows as $row) {
-            fputcsv($stream, [$row['eaglesId'], $row['studentNumber'], $row['englishName'], $row['fullName'], $row['email']], ',', '"', '');
+            fputcsv($stream, array_values(array_intersect_key($row['native'], array_flip(self::NATIVE_HEADERS))), ',', '"', '');
         }
         rewind($stream);
         $csv = stream_get_contents($stream);
@@ -190,8 +274,8 @@ class roster_importer {
             'uutype' => UU_USER_ADD_UPDATE,
             'uupasswordnew' => 1,
             'uuupdatetype' => UU_UPDATE_FILEOVERRIDE,
-            'uupasswordold' => 0,
-            'uuforcepasswordchange' => UU_PWRESET_ALL,
+            'uupasswordold' => 1,
+            'uuforcepasswordchange' => UU_PWRESET_NONE,
             'uuallowrenames' => 0,
             'uuallowdeletes' => 0,
             'uuallowsuspends' => 0,
@@ -202,7 +286,6 @@ class roster_importer {
         ob_start();
         try {
             $processor->process();
-            $progresshtml = ob_get_contents();
         } finally {
             ob_end_clean();
             $reader->cleanup(true);
@@ -212,7 +295,13 @@ class roster_importer {
         if ($counts['errors'] > 0 || $counts['skipped'] > 0 || $processed !== count($rows)) {
             throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
         }
-        return ['stats' => $processor->get_stats(), 'progresshtml' => is_string($progresshtml) ? $progresshtml : ''];
+        return [
+            'stats' => [
+                'created' => $counts['created'],
+                'updated' => $counts['updated'],
+                'unchanged' => $counts['unchanged'],
+            ],
+        ];
     }
 
     private function apply_sis_memberships(array $rows, string $secret, string $importid): array {
@@ -228,13 +317,32 @@ class roster_importer {
             $base = ['eaglesId' => $row['eaglesId'], 'studentNumber' => $row['studentNumber']];
             $commands = [
                 ['action' => 'upsert_user', 'payload' => $base + [
-                    'englishName' => $row['englishName'], 'fullName' => $row['fullName'], 'email' => $row['email'], 'level' => $row['level'],
+                    'englishName' => $row['englishName'], 'fullName' => $row['fullName'], 'email' => $row['email'],
+                    'level' => $row['level'], 'moodleProfile' => [
+                        'institution' => 'The Eagles Club',
+                        'city' => 'TP Ho Chi Minh',
+                        'country' => 'VN',
+                        'timezone' => 'Asia/Ho_Chi_Minh',
+                        'lang' => 'vi',
+                        'mailformat' => 1,
+                        'maildisplay' => 2,
+                        'maildigest' => 1,
+                        'htmleditor' => 0,
+                        'autosubscribe' => 1,
+                        'emailstop' => 0,
+                    ],
                 ]],
                 ['action' => 'promote_student', 'payload' => $base + ['fromLevel' => '', 'toLevel' => $row['level']]],
-                ['action' => 'add_cohort', 'payload' => $base + ['cohortIdnumber' => 'eagles-club', 'cohortName' => 'Eagles Club']],
+                ['action' => 'add_cohort', 'payload' => $base + ['cohortIdnumber' => 'eaglesclub', 'cohortName' => 'Eagles Club']],
             ];
-            foreach ($commands as $command) {
-                $id = 'roster' . $importid . substr(hash('sha256', $row['eaglesId']), 0, 16) . $command['action'];
+            if ($row['cohort3'] === 'ielts') {
+                $commands[] = ['action' => 'add_cohort', 'payload' => $base + [
+                    'cohortIdnumber' => 'ielts', 'cohortName' => 'B2+ IELTS',
+                ]];
+            }
+            foreach ($commands as $commandindex => $command) {
+                $id = 'roster' . $importid . substr(hash('sha256', $row['eaglesId']), 0, 16) .
+                    $command['action'] . $commandindex;
                 $receipt = $processor->apply(['id' => $id, 'action' => $command['action'], 'payload' => $command['payload']], false, $secret);
                 if (($receipt['outcome'] ?? '') !== 'applied') {
                     throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
@@ -264,7 +372,47 @@ class roster_importer {
         return $links;
     }
 
-    public function import_workbook(array $rows, string $content): array {
+    /** Record bounded exception metadata without logging roster values or exception messages. */
+    private function record_apply_failure(array &$diagnostics, string $phase, \Throwable $error): string {
+        $chain = [];
+        $current = $error;
+        for ($depth = 0; $current !== null && $depth < 5; $depth++, $current = $current->getPrevious()) {
+            $entry = [
+                'class' => get_class($current),
+                'file' => basename($current->getFile()),
+                'line' => (int)$current->getLine(),
+            ];
+            if ($current instanceof \moodle_exception) {
+                $entry['errorcode'] = substr(clean_param($current->errorcode, PARAM_ALPHANUMEXT), 0, 80);
+            }
+            $chain[] = $entry;
+        }
+        $signaturedata = ['phase' => $phase, 'chain' => $chain];
+        $signature = hash('sha256', json_encode($signaturedata, JSON_UNESCAPED_SLASHES));
+        if (!isset($diagnostics[$signature])) {
+            $diagnostics[$signature] = $signaturedata + ['count' => 0];
+        }
+        $diagnostics[$signature]['count']++;
+        if ($error instanceof \moodle_exception) {
+            $code = substr(clean_param($error->errorcode, PARAM_ALPHANUMEXT), 0, 80);
+            return $code !== '' ? $code : 'apply_failed';
+        }
+        return 'apply_failed';
+    }
+
+    /** Emit aggregate technical metadata only; never include student identifiers or exception messages. */
+    private function log_apply_diagnostics(string $importid, array $diagnostics): void {
+        foreach ($diagnostics as $diagnostic) {
+            error_log('[enrol_sis roster import] ' . json_encode([
+                'import' => $importid,
+                'failed_rows' => (int)$diagnostic['count'],
+                'phase' => $diagnostic['phase'],
+                'exceptions' => $diagnostic['chain'],
+            ], JSON_UNESCAPED_SLASHES));
+        }
+    }
+
+    public function import_csv(array $rows): array {
         global $DB;
         $baseurl = rtrim((string)get_config('enrol_sis', 'sisbaseurl'), '/');
         $secret = (string)get_config('enrol_sis', 'provisioningsecret');
@@ -274,37 +422,94 @@ class roster_importer {
         if (!enrol_is_enabled('sis')) {
             throw new \moodle_exception('sisdisabled', 'enrol_sis');
         }
-        $this->preflight($rows);
+        $preflight = $this->preflight($rows);
+        $validrows = $preflight['rows'];
+        $issues = $preflight['issues'];
+        if (!$validrows) {
+            return [
+                'count' => 0,
+                'skipped' => count(array_unique(array_map(static fn(array $issue): string => (string)$issue['rowNumber'], $issues))),
+                'linked' => 0,
+                'pending' => 0,
+                'stats' => ['created' => 0, 'updated' => 0, 'unchanged' => 0],
+                'issues' => $issues,
+            ];
+        }
         $lockfactory = \core\lock\lock_config::get_lock_factory('enrol_sis');
         $lock = $lockfactory->get_lock('roster-import', 0);
         if (!$lock) {
             throw new \moodle_exception('rosterimportinvalid', 'enrol_sis');
         }
         try {
-            $native = $this->import_native_users($rows);
             $importid = bin2hex(random_bytes(6));
-            $links = $this->apply_sis_memberships($rows, $secret, $importid);
-            $pending = count($links);
-            try {
-                $client = new sis_client();
-                foreach (array_chunk($links, 250) as $batch) {
-                    $client->link_users($baseurl, $secret, $batch);
-                    foreach ($batch as $linkdata) {
-                        $DB->set_field('enrol_sis_link', 'status', 'active', ['eaglesid' => $linkdata['eaglesId']]);
-                        $DB->set_field('enrol_sis_link', 'lasterrorcode', null, ['eaglesid' => $linkdata['eaglesId']]);
-                        $DB->set_field('enrol_sis_link', 'timemodified', time(), ['eaglesid' => $linkdata['eaglesId']]);
+            $stats = ['created' => 0, 'updated' => 0, 'unchanged' => 0];
+            $links = [];
+            $diagnostics = [];
+            foreach ($validrows as $row) {
+                $transaction = $DB->start_delegated_transaction();
+                $phase = 'native_user_import';
+                try {
+                    $native = $this->import_native_users([$row]);
+                    $phase = 'sis_memberships';
+                    $rowlinks = $this->apply_sis_memberships([$row], $secret, $importid);
+                    $transaction->allow_commit();
+                    foreach ($stats as $key => $count) {
+                        $stats[$key] += (int)($native['stats'][$key] ?? 0);
                     }
-                    $pending -= count($batch);
+                    foreach ($rowlinks as $link) {
+                        $links[] = $link;
+                    }
+                } catch (\Throwable $error) {
+                    $code = $this->record_apply_failure($diagnostics, $phase, $error);
+                    try {
+                        $transaction->rollback($error);
+                    } catch (\Throwable $rolledback) {
+                        $error = $rolledback;
+                    }
+                    $issues[] = [
+                        'rowNumber' => (int)($row['rowNumber'] ?? 0),
+                        'eaglesId' => (string)$row['eaglesId'],
+                        'code' => $code ?: 'apply_failed',
+                    ];
                 }
-            } catch (\Throwable $error) {
-                mtrace('SIS roster link deferred for scheduled retry (' . get_class($error) . ').');
+            }
+
+            $this->log_apply_diagnostics($importid, $diagnostics);
+
+            $linked = 0;
+            $pending = 0;
+            $client = new sis_client();
+            foreach ($links as $linkdata) {
+                try {
+                    $client->link_users($baseurl, $secret, [$linkdata]);
+                    $DB->set_field('enrol_sis_link', 'status', 'active', ['eaglesid' => $linkdata['eaglesId']]);
+                    $DB->set_field('enrol_sis_link', 'lasterrorcode', null, ['eaglesid' => $linkdata['eaglesId']]);
+                    $DB->set_field('enrol_sis_link', 'timemodified', time(), ['eaglesid' => $linkdata['eaglesId']]);
+                    $linked++;
+                } catch (\Throwable $error) {
+                    $pending++;
+                    $issues[] = [
+                        'rowNumber' => 0,
+                        'eaglesId' => (string)$linkdata['eaglesId'],
+                        'code' => 'sis_link_pending',
+                    ];
+                    mtrace('SIS roster link deferred for scheduled retry (' . get_class($error) . ').');
+                }
+            }
+
+            $skippedrows = [];
+            foreach ($issues as $issue) {
+                if (($issue['code'] ?? '') !== 'sis_link_pending') {
+                    $skippedrows[(string)($issue['rowNumber'] ?? $issue['eaglesId'] ?? '')] = true;
+                }
             }
             return [
-                'count' => count($rows),
-                'linked' => count($links) - $pending,
+                'count' => array_sum($stats),
+                'skipped' => count($skippedrows),
+                'linked' => $linked,
                 'pending' => $pending,
-                'stats' => $native['stats'],
-                'progresshtml' => $native['progresshtml'],
+                'stats' => $stats,
+                'issues' => $issues,
             ];
         } finally {
             $lock->release();
